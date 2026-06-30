@@ -482,6 +482,9 @@ public sealed class MqttClient_Tests : BaseTestClass
         _ = Task.Run(async () =>
         {
             using var clientSocket = await listener.AcceptTcpClientAsync();
+            // use same small receive buffer, so the connection stalls after just a little data.
+            // we could also cramp up the example payload below to use some megabytes instead of 64kb
+            clientSocket.ReceiveBufferSize = 1024;
             await using var stream = clientSocket.GetStream();
 
             // Read CONNECT
@@ -492,18 +495,18 @@ public sealed class MqttClient_Tests : BaseTestClass
             var connack = new byte[] { 0x20, 0x02, 0x00, 0x00 };
             await stream.WriteAsync(connack.AsMemory(), CancellationToken.None);
 
-            // Wait until client drops connection because of ping timeout
-            while (true)
-            {
-                var readCount = await stream.ReadAsync(buffer.AsMemory(), CancellationToken.None);
-                if (readCount == 0)
-                {
-                    break; // connection closed
-                }
-            }
+            // Stop reading from now on. This models a half-open / stalled connection:
+            // the client's TCP send buffer fills up and any further send blocks.
+            await Task.Delay(TimeSpan.FromSeconds(30), CancellationToken.None);
         });
 
         await client.ConnectAsync(options, CancellationToken.None);
+
+        // Push a small 64 KB payload that the non-reading server can't "drain".
+        // With the small socket buffers this stalls the send, so the next keep-alive
+        // PINGREQ send blocks until the ping timeout cancels it.
+        // Thils will produce an OperationCanceledException on the send.
+        _ = client.PublishAsync(new MqttApplicationMessageBuilder().WithTopic("t").WithPayload(new byte[64 * 1024]).Build());
 
         var timeoutTask = Task.Delay(TimeSpan.FromSeconds(10));
         var completedTask = await Task.WhenAny(disconnectedTask.Task, timeoutTask);
